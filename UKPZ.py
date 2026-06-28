@@ -10,7 +10,6 @@ warnings.filterwarnings('ignore')
 st.set_page_config(page_title="УКПЗ Симулятор", layout="wide", page_icon="🛢️")
 st.title("УКПЗ: Симулятор управления горизонтальной скважиной")
 
-# Стили для центрирования текста в таблицах
 st.markdown("""
 <style>
     [data-testid="stDataFrame"] table { text-align: center !important; }
@@ -30,28 +29,27 @@ params = []
 if mode == "Добыча (Приток)":
     for i in range(NUM_ZONES):
         with st.sidebar.expander(f"Интервал {i+1}"):
-            p = st.slider("Давление (МПа)", 0.0, 25.0, 10.0, 0.5, key=f"p_{i}")
+            # Ползунок давления удален
             t = st.slider("Температура (°C)", 0.0, 60.0, 20.0, 1.0, key=f"t_{i}")
             v = st.slider("Вязкость (сПз)", 0.001, 111.0, 15.0, 0.1, key=f"v_{i}")
-            params.append({"p": p, "t": t, "v": v, "inj": None})
+            # Давление теперь None
+            params.append({"p": None, "t": t, "v": v, "inj": None})
 else:
     for i in range(NUM_ZONES):
         with st.sidebar.expander(f"Интервал {i+1}"):
-            # Приёмистость от 0 до 300
             inj = st.slider("Приёмистость (м3/сут)", 0, 300, 150, 10, key=f"inj_{i}")
-            # Давление убрано из ввода в режиме закачки
             params.append({"p": None, "t": None, "v": None, "inj": inj})
 
 # --- ЛОГИКА РАСЧЕТА ---
 zone_data = []
 schedule_df = pd.DataFrame()
-metrics_values = {"avg": 0, "total": 0}
+metrics_values = {"avg": 0}
 
 if mode == "Добыча (Приток)":
     for i, d in enumerate(params):
         status = "Открыт"
         reason = "Нормальный режим"
-        # Логика притока
+        # Логика только по температуре и вязкости
         if d["t"] < 10.0 or d["v"] < 0.01:
             status = "Закрыт"
             reason = "Прорыв газа (Т < 10°C или Вязк < 0.01 сПз)"
@@ -60,21 +58,29 @@ if mode == "Добыча (Приток)":
             reason = "Прорыв воды (Вязк < 2.0 сПз)"
         zone_data.append({
             "Интервал": f"Зона {i+1}", 
-            "Давление": d["p"], "Температура": d["t"], "Вязкость": d["v"], 
+            "Температура": d["t"], "Вязкость": d["v"], 
             "Статус": status, "Причина": reason
         })
 else:
     # --- ЛОГИКА ЗАКАЧКИ ---
     inj_values = [d["inj"] for d in params]
-    avg_inj = sum(inj_values) / NUM_ZONES
-    threshold = avg_inj * 1.3
-    
+
+    # 1. Исключаем нулевые значения из первичного расчета порога
+    valid_inj = [q for q in inj_values if q > 0]
+    initial_avg = sum(valid_inj) / len(valid_inj) if valid_inj else 0
+    threshold = initial_avg * 1.3 if initial_avg > 0 else float('inf')
+
     active_indices = []
     for i, q in enumerate(inj_values):
-        if q > threshold:
+        if q == 0:
             zone_data.append({
                 "Интервал": f"Зона {i+1}", "Приёмистость": q, 
-                "Статус": "Закрыт", "Причина": f"Прорыв закачки (>30% от средней {avg_inj:.0f} м3/сут)"
+                "Статус": "Закрыт", "Причина": "Приемистость = 0 (заглушен)"
+            })
+        elif q > threshold:
+            zone_data.append({
+                "Интервал": f"Зона {i+1}", "Приёмистость": q, 
+                "Статус": "Закрыт", "Причина": f"Прорыв закачки (>30% от средней {initial_avg:.0f} м3/сут)"
             })
         else:
             active_indices.append(i)
@@ -83,9 +89,12 @@ else:
                 "Статус": "Открыт", "Причина": "Работает по графику оптимизации"
             })
 
+    # 2. Пересчитываем среднюю ТОЛЬКО по ОТКРЫТЫМ интервалам для метрики
+    open_inj_values = [inj_values[i] for i in active_indices]
+    metrics_values["avg"] = round(sum(open_inj_values) / len(open_inj_values), 1) if open_inj_values else 0.0
+
     # --- ОПТИМИЗАЦИЯ РАСПИСАНИЯ ---
     table_rows = []
-    final_daily_vol_per_zone = 0.0
     
     if active_indices:
         active_qs = [inj_values[i] for i in active_indices]
@@ -100,7 +109,6 @@ else:
         best_V = 0.0
         best_x = [0.0] * n
 
-        # Перебор совместного времени
         for y in np.linspace(0, 24, 1000):
             V_cand = (24.0 + y * (S2 - 1.0)) / S1
             x_cand = [(V_cand - qs_joint[i] * y) / active_qs[i] for i in range(n)]
@@ -110,8 +118,6 @@ else:
                     best_V = V_cand
                     best_y = y
                     best_x = x_cand
-
-        final_daily_vol_per_zone = best_V
 
         for i in range(NUM_ZONES):
             if i in active_indices:
@@ -143,44 +149,41 @@ else:
             })
             
     schedule_df = pd.DataFrame(table_rows)
-    metrics_values["avg"] = round(avg_inj, 1)
-    # Общая закачка считаем, но не выводим в метриках по требованию
 
-# --- ВИЗУАЛИЗАЦИЯ СХЕМЫ (Исправлены координаты для избежания наложения) ---
-fig, ax = plt.subplots(figsize=(14, 5)) # Увеличена высота фигуры
-ax.set_xlim(0, NUM_ZONES * 2.5 + 0.5) # Увеличен шаг по X
-ax.set_ylim(0, 12) # Увеличен диапазон по Y для разнесения текста
+# --- ВИЗУАЛИЗАЦИЯ СХЕМЫ ---
+fig, ax = plt.subplots(figsize=(15, 6))
+ax.set_xlim(0, NUM_ZONES * 2.8 + 0.5)
+ax.set_ylim(0, 13)
 ax.axis('off')
 
-# Фон пласта (поднят выше)
-ax.fill_between([0.4, NUM_ZONES*2.5+0.1], 9.0, 11.5, color='#F0F4F8', alpha=0.7)
-ax.text(0.5, 11.2, "Пласт / Коллектор", fontsize=11, color='#555555', style='italic')
+# Фон пласта
+ax.fill_between([0.4, NUM_ZONES*2.8+0.1], 10.0, 12.5, color='#F0F4F8', alpha=0.7)
+ax.text(0.5, 12.2, "Пласт / Коллектор", fontsize=11, color='#555555', style='italic')
 
-# Ствол скважины (центр по Y=6)
-ax.plot([0.4, NUM_ZONES*2.5+0.1], [6, 6], color='#2C3E50', linewidth=6, zorder=1)
-ax.plot([0.4, NUM_ZONES*2.5+0.1], [6, 6], color='#BDC3C7', linestyle='--', linewidth=1.5, zorder=2)
+# Ствол скважины
+ax.plot([0.4, NUM_ZONES*2.8+0.1], [6.5, 6.5], color='#2C3E50', linewidth=6, zorder=1)
+ax.plot([0.4, NUM_ZONES*2.8+0.1], [6.5, 6.5], color='#BDC3C7', linestyle='--', linewidth=1.5, zorder=2)
 
 for i, data in enumerate(zone_data):
-    x = i * 2.5 + 1.25 # Шаг 2.5 вместо 2.2
-    y = 6
+    x = i * 2.8 + 1.4
+    y = 6.5
     
     color = "#27AE60" if data["Статус"] == "Открыт" else "#C0392B"
     
-    # Клапан
-    circle = patches.Circle((x, y), radius=0.4, facecolor=color, edgecolor='black', linewidth=1.5, alpha=0.9, zorder=3)
+    circle = patches.Circle((x, y), radius=0.35, facecolor=color, edgecolor='black', linewidth=1.5, alpha=0.9, zorder=3)
     ax.add_patch(circle)
-    ax.text(x, y, "ОТК" if data["Статус"]=="Открыт" else "ЗАК", ha='center', va='center', color='white', fontsize=9, fontweight='bold', zorder=4)
+    ax.text(x, y, "ОТК" if data["Статус"]=="Открыт" else "ЗАК", ha='center', va='center', color='white', fontsize=8, fontweight='bold', zorder=4)
     
-    # Стрелки потока
     if data["Статус"] == "Открыт":
-        ax.arrow(x, 10.5, 0, -3.8, head_width=0.15, head_length=0.25, fc=color, ec=color, alpha=0.6, zorder=2)
-        ax.arrow(x, 1.5, 0, 3.8, head_width=0.15, head_length=0.25, fc=color, ec=color, alpha=0.6, zorder=2)
+        ax.arrow(x, 11.5, 0, -4.0, head_width=0.12, head_length=0.2, fc=color, ec=color, alpha=0.6, zorder=2)
+        ax.arrow(x, 1.5, 0, 4.0, head_width=0.12, head_length=0.2, fc=color, ec=color, alpha=0.6, zorder=2)
         
-    # Текст Зоны (выше стрелок)
-    ax.text(x, 10.0, f"Зона {i+1}", ha='center', fontsize=10, fontweight='bold')
+    ax.text(x, 11.0, f"Зона {i+1}", ha='center', fontsize=10, fontweight='bold')
     
-    # Текст Причины (внизу, с запасом)
-    ax.text(x, 0.8, data["Причина"], ha='center', fontsize=8, color='#7F8C8D', fontweight='bold', wrap=True)
+    reason_text = data["Причина"]
+    if len(reason_text) > 28:
+        reason_text = reason_text[:27] + "..."
+    ax.text(x, 1.2, reason_text, ha='center', va='top', fontsize=7.5, color='#555555', fontweight='bold')
 
 plt.tight_layout()
 
@@ -202,14 +205,12 @@ with col_rec:
             return ''
             
         display_cols = ["Интервал", "Соло-режим (ч)", "Совместный режим (ч)", "Статус"]
-        styled_df = schedule_df[display_cols].style.map(color_status, subset=['Статус']) \
-                                               .format("{:.1f}", subset=["Соло-режим (ч)", "Совместный режим (ч)"])
+        styled_df = schedule_df[display_cols].style.map(color_status, subset=['Статус']).format("{:.1f}", subset=["Соло-режим (ч)", "Совместный режим (ч)"])
         st.dataframe(styled_df, hide_index=True, use_container_width=True)
         
-        # Метрики под таблицей (Убрана общая закачка)
         st.divider()
         c1, _ = st.columns(2)
-        c1.metric("Средняя приёмистость (вход)", f"{metrics_values['avg']} м3/сут")
+        c1.metric("Средняя приёмистость (активных)", f"{metrics_values['avg']} м3/сут")
         
     else:
         st.success("Контроль притока активен.")
